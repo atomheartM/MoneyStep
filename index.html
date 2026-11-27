@@ -378,12 +378,24 @@ const WHO = {
 /* ---------------- 3. 저장 ---------------- */
 const KEY = 'moneystep.story.v1';
 function blankState() {
-  return { version: 1, createdAt: today(), intro: false, placement: null, lessons: {}, days: [], lastVisit: null, glossary: {}, wrongBank: [], current: null, acorns: 0, sound: true };
+  return { version: 1, createdAt: today(), intro: false, placement: null, lessons: {}, days: [], lastVisit: null, glossary: {}, wrongBank: [], current: null, acorns: 0, sound: true, rewarded: {} };
 }
 let storageOk = true;
+/* 테스트용 도구 표시 여부: 주소 끝에 ?debug 를 붙였을 때만 (일반 사용자에게는 숨김, Q-6) */
+const DEBUG = (() => { try { return new URLSearchParams(location.search).has('debug'); } catch (e) { return false; } })();
 function loadState() {
-  try { const raw = localStorage.getItem(KEY); if (raw) { const d = JSON.parse(raw); if (d && d.version === 1) return Object.assign(blankState(), d); } } catch (e) { storageOk = false; }
+  try { const raw = localStorage.getItem(KEY); if (raw) { const d = JSON.parse(raw); if (d && d.version === 1) return Object.assign(blankState(), d, d.rewarded ? {} : { rewarded: null }); } } catch (e) { storageOk = false; }
   return blankState();
+}
+/* 예전 기록에는 rewarded(도토리를 받은 문제 목록)가 없음(불러올 때 null로 표시): 이미 끝낸 레슨의 문제는 받은 것으로 채움 */
+function migrate(st) {
+  if (!st.rewarded || typeof st.rewarded !== 'object') {
+    st.rewarded = {};
+    Object.entries(st.lessons || {}).forEach(([lid, ls]) => {
+      if (L[lid] && ls && (ls.everDone || ls.status === 'done')) L[lid].steps.forEach((x, i) => { if (GRADED.includes(x.t)) st.rewarded[lid + ':' + i] = 1; });
+    });
+  }
+  return st;
 }
 let S = loadState();
 function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { storageOk = false; } }
@@ -702,9 +714,9 @@ const SIMS = {
     params: [{ k: 'p', label: '빌리는 돈', unit: '만 원', min: 100, max: 50000, step: 100, def: 1000 }, { k: 'y', label: '기간', unit: '년', min: 1, max: 40, step: 1, def: 3 }, { k: 'r', label: '연 금리', unit: '%', min: 0.5, max: 15, step: 0.1, def: 5 }],
     compute(v) {
       const P = v.p * 1e4, n = Math.round(v.y) * 12, top = Math.max(10, Math.ceil(v.r) + 1), labels = [], data = [];
-      for (let a = 1; a <= top + 1e-9; a += 0.5) { labels.push(a); data.push(pmt(P, a / 100, n)); }
+      for (let a = 0.5; a <= top + 1e-9; a += 0.5) { labels.push(a); data.push(pmt(P, a / 100, n)); }
       const m = pmt(P, v.r / 100, n);
-      return { chart: { type: 'line', labels, xUnit: '%', series: [{ name: '금리별 월 상환액', data, color: C.green }], marker: { fi: (v.r - 1) / 0.5, value: m, label: nf(v.r, 1) + '%' } },
+      return { chart: { type: 'line', labels, xUnit: '%', series: [{ name: '금리별 월 상환액', data, color: C.green }], marker: { fi: (v.r - 0.5) / 0.5, value: m, label: nf(v.r, 1) + '%' } },
         stats: [['매달 내는 돈', won(m)], ['총 상환액', man(m * n)], ['총이자', man(m * n - P)]] };
     }, note: '매달 같은 금액씩 원금과 이자를 함께 갚는 방식(원리금균등) 기준이에요. ' + CHECK },
   purchase: { title: '돈의 가치 변화', ch: 4, desc: '물가가 오르면 같은 돈으로 살 수 있는 양이 얼마나 줄어드는지 봐요.',
@@ -728,7 +740,7 @@ const SIMS = {
     params: [{ k: 'm', label: '매달 모으는 돈', unit: '만 원', min: 1, max: 100, step: 1, def: 20 }, { k: 'r', label: '연 수익률(가정)', unit: '%', min: 0, max: 8, step: 0.1, def: 4 },
              { k: 'a', label: '시작 나이', unit: '살', min: 20, max: 50, step: 1, def: 25 }, { k: 'e', label: '모으는 마지막 나이', unit: '살', min: 50, max: 65, step: 1, def: 60 }],
     compute(v) {
-      const M = v.m * 1e4, r = v.r / 100, a = Math.round(v.a), e = Math.max(Math.round(v.e), a + 1), late = a + 10;
+      const M = v.m * 1e4, r = v.r / 100, a = Math.round(v.a), e = Math.max(Math.round(v.e), a), late = a + 10;
       const ages = [], mine = [], later = [];
       for (let age = 20; age <= e; age++) {
         ages.push(age);
@@ -954,7 +966,8 @@ function answer(sess, idx, step, ok, extra) {
   st.combo = ok ? (st.combo || 0) + 1 : 0;
   if (ok) {
     st.correct++; st.streak = 0;
-    if (!retry && !sess.noReward) { earned = 1; S.acorns++; st.earned = (st.earned || 0) + 1; }
+    const rk = sess.rewardKey ? sess.rewardKey(idx) : null;
+    if (!retry && rk && !S.rewarded[rk]) { S.rewarded[rk] = 1; earned = 1; S.acorns++; st.earned = (st.earned || 0) + 1; }
     sess.onCorrect && sess.onCorrect(step, idx);
   } else {
     st.wrong++; st.streak++;
@@ -1021,7 +1034,7 @@ function openLessonSheet(lid) {
   const qn = les.steps.filter(s => GRADED.includes(s.t)).length;
   const label = st && st.status === 'doing' ? '이어서 하기' : isDone(lid) ? '다시 보기' : '시작하기';
   openSheet(`<div style="display:flex;gap:12px;align-items:center"><div style="font-size:40px">${les.icon}</div><div><small class="small">${ch.id}장 ${ch.title} · ${lid}${les.mission ? ' · 도전 미션' : ''}</small><h3>${les.title}</h3></div></div>
-    <p>${les.sub}</p><p class="small">문제 ${qn}개 · 약 5분 · 맞힐 때마다 도토리 +1${les.mission ? ', 완료하면 +5' : ', 완료하면 +3'}</p>
+    <p>${les.sub}</p><p class="small">문제 ${qn}개 · 약 5분 · ${isDone(lid) ? '다시 보기 (도토리는 처음 한 번만 받아요)' : `처음 맞힌 문제마다 도토리 +1, 완료하면 +${les.mission ? 5 : 3}`}</p>
     <button class="btn" data-start="${lid}">${label}</button>`);
 }
 function viewIntro() {
@@ -1043,12 +1056,15 @@ function openLesson(lid) {
   renderStep({
     title: `${les.ch}장 · ${les.title}`, steps: les.steps, st,
     persist() { S.lessons[lid] = st; save(); },
+    rewardKey: idx => lid + ':' + idx,
     onWrong(step, idx) { if (!S.wrongBank.some(w => w.lid === lid && w.idx === idx)) S.wrongBank.push({ lid, idx, at: today() }); },
     onQuit() { navigate('#home'); },
     onDone() {
       const first = !st.everDone, bonus = first ? (les.mission ? 5 : 3) : 0;
+      const ch = CH.find(c => c.id === les.ch), chBefore = ch.lessons.every(isDone), allBefore = ALL.every(isDone);
       S.acorns += bonus; st.bonus = bonus;
       st.status = 'done'; st.everDone = true; st.doneAt = today(); st.doneCount = (st.doneCount || 0) + 1;
+      st.chClear = !chBefore && ch.lessons.every(isDone); st.allClear = !allBefore && ALL.every(isDone);
       if (S.current === lid) S.current = null; save();
       navigate('#done/' + lid);
     }
@@ -1060,7 +1076,7 @@ function viewDone(lid) {
   const graded = les.steps.filter(s => GRADED.includes(s.t)).length, firstOk = graded - st.requeued.length;
   const ch = CH.find(c => c.id === les.ch), chDone = ch.lessons.every(isDone), allDone = ALL.every(isDone);
   const nxt = ALL[ALL.indexOf(lid) + 1], terms = termsIn(les.steps);
-  const title = allDone ? '1년 이야기 완주!' : chDone && les === L[ch.lessons[ch.lessons.length - 1]] ? `${ch.id}장 클리어!` : les.mission ? '도전 성공!' : '레슨 완료!';
+  const title = st.allClear ? '1년 이야기 완주!' : st.chClear ? `${ch.id}장 클리어!` : les.mission ? '도전 성공!' : '레슨 완료!';
   app().innerHTML = `<div class="result">${daram('cheer', 140)}<h2>${title}</h2><p>${les.title}</p>
     <div class="reward"><div><b>${ACORN}+${(st.earned || 0) + (st.bonus || 0)}</b><span>받은 도토리</span></div><div><b>${firstOk}/${graded}</b><span>한 번에 맞힘</span></div></div>
     ${st.requeued.length ? '<p class="small">틀렸던 문제는 복습함에 넣어 두었어요.</p>' : ''}
@@ -1113,16 +1129,23 @@ function viewReview(mode) {
   const steps = buildReview(3);
   if (!steps.length) { setFocus(false); app().innerHTML = `${topbar()}<div class="hello">${daram('think', 84)}<div class="speech"><b class="t">아직 복습할 게 없어!</b>레슨을 하나 끝내거나 용어를 눌러 보면 복습 문제가 생겨.<button class="btn" data-go="#home">지도로</button></div></div>`; return; }
   const st = { queue: steps.map((_, i) => i), pos: 0, requeued: [], streak: 0, correct: 0, wrong: 0, earned: 0 }, back = mode === 'back';
+  let removed = 0, kept = 0;
   const sess = {
     title: back ? '오랜만이야! 지난 내용 3문제로 몸풀기' : '복습 3문제', steps, st, noRequeue: true,
     banner: back ? `<div class="hello" style="margin:0 0 14px">${daram('happy', 64)}<div class="speech"><b class="t">오랜만이야!</b>지난번 내용 3문제만 풀고 시작하자. <button class="btn sm ghost" id="skipRv" style="margin-top:8px">건너뛰기</button></div></div>` : '',
     persist() { save(); },
-    onCorrect(step) { if (step._src) S.wrongBank = S.wrongBank.filter(w => !(w.lid === step._src.lid && w.idx === step._src.idx)); },
+    onCorrect(step) { if (step._src && S.wrongBank.some(w => w.lid === step._src.lid && w.idx === step._src.idx)) { S.wrongBank = S.wrongBank.filter(w => !(w.lid === step._src.lid && w.idx === step._src.idx)); removed++; } },
+    onWrong(step) { if (step._src && S.wrongBank.some(w => w.lid === step._src.lid && w.idx === step._src.idx)) kept++; },
     onQuit() { navigate('#home'); },
     onDone() {
       hideFb();
-      app().innerHTML = `<div class="result">${daram('cheer', 130)}<h2>복습 완료!</h2><p>${st.correct}/${steps.length} 정답 · 도토리 +${st.earned}</p>
-        <p class="small">${st.wrong ? '틀린 문제는 복습함에 남겨 두었어요.' : '맞힌 오답은 복습함에서 뺐어요.'}</p></div>`;
+      const notes = [];
+      if (removed) notes.push(`다시 맞힌 ${removed}문제는 복습함에서 뺐어요.`);
+      if (kept) notes.push(`복습함에 있던 ${kept}문제는 다시 맞힐 때까지 남아 있어요.`);
+      if (st.wrong && !kept) notes.push('틀린 문제는 해설을 한 번 더 읽어 보세요.');
+      if (!st.wrong && !removed) notes.push('모두 맞혔어요!');
+      app().innerHTML = `<div class="result">${daram('cheer', 130)}<h2>복습 완료!</h2><p>${st.correct}/${steps.length} 정답</p>
+        <p class="small">${notes.join(' ')}</p></div>`;
       setAction(`${nextLesson() ? `<button class="btn" data-lesson-go="${nextLesson()}">이야기 이어 가기</button><div style="height:10px"></div>` : ''}<button class="btn ghost" data-go="#home">지도로</button>`);
     }
   };
@@ -1166,15 +1189,15 @@ function viewRecords() {
     <div class="card"><b>기록 옮기기</b><p class="small">브라우저 데이터를 지우거나 기기를 바꾸면 기록이 사라져요. 파일로 내보내 두었다가 불러올 수 있어요.</p>
       <div class="btn-row"><button class="btn sm" id="exp">기록 내보내기</button><button class="btn sm ghost" id="impBtn">기록 불러오기</button></div><input type="file" id="imp" accept="application/json,.json" hidden></div>
     <div class="card"><b>처음부터 다시</b><p class="small">진행 상황, 도토리, 용어장, 복습함을 모두 지워요.</p><button class="btn sm ghost" id="reset" style="color:var(--red)">기록 초기화</button>
-      <details><summary>테스트용 도구</summary><p class="small">며칠 만에 접속한 상황(복습 3문제부터 시작)을 확인할 때 써요.</p><button class="btn sm ghost" id="fakeAway">마지막 접속일을 5일 전으로 바꾸기</button></details></div>`;
+      ${DEBUG ? `<details><summary>테스트용 도구</summary><p class="small">며칠 만에 접속한 상황(복습 3문제부터 시작)을 확인할 때 써요.</p><button class="btn sm ghost" id="fakeAway">마지막 접속일을 5일 전으로 바꾸기</button></details>` : ''}</div>`;
   $('#sound').onclick = () => { S.sound = S.sound === false; save(); toast(S.sound ? '효과음을 켰어요' : '효과음을 껐어요'); viewRecords(); };
   $('#exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' })); a.download = `moneystep-story-기록-${today()}.json`; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500); };
   $('#impBtn').onclick = () => $('#imp').click();
   $('#imp').onchange = e => { const f = e.target.files[0]; if (!f) return; const rd = new FileReader();
-    rd.onload = () => { try { const d = JSON.parse(rd.result); if (!d || d.version !== 1 || typeof d.lessons !== 'object' || !('acorns' in d)) throw 0; S = Object.assign(blankState(), d); save(); toast('기록을 불러왔어요'); viewRecords(); } catch (err) { toast('머니스텝 스토리 기록 파일이 아니에요'); } };
+    rd.onload = () => { try { const d = JSON.parse(rd.result); if (!d || d.version !== 1 || typeof d.lessons !== 'object' || !('acorns' in d)) throw 0; S = migrate(Object.assign(blankState(), d, d.rewarded ? {} : { rewarded: null })); save(); toast('기록을 불러왔어요'); viewRecords(); } catch (err) { toast('머니스텝 스토리 기록 파일이 아니에요'); } };
     rd.readAsText(f); };
   $('#reset').onclick = () => { if (confirm('정말 모든 기록을 지울까요? 되돌릴 수 없어요.')) { S = blankState(); save(); toast('기록을 초기화했어요'); navigate('#home'); } };
-  $('#fakeAway').onclick = () => { const d = new Date(); d.setDate(d.getDate() - 5); S.lastVisit = today(d); save(); toast('새로고침하면 복습 3문제부터 시작해요'); };
+  if ($('#fakeAway')) $('#fakeAway').onclick = () => { const d = new Date(); d.setDate(d.getDate() - 5); S.lastVisit = today(d); save(); toast('새로고침하면 복습 3문제부터 시작해요'); };
 }
 
 /* ---------------- 9. 시트·용어 ---------------- */
@@ -1218,6 +1241,7 @@ function route() {
   if (v !== 'lesson' && v !== 'review') window.scrollTo(0, 0);
 }
 (function init() {
+  S = migrate(S);
   const t = today(), prev = S.lastVisit;
   const away = S.intro && prev && daysBetween(prev, t) >= 3 && buildReview(1).length > 0;
   S.lastVisit = t; save();
